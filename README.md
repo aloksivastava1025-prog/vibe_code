@@ -1,7 +1,3 @@
-<<<<<<< HEAD
-# vibe_code
-vibe coded software or application
-=======
 # SaaS Analytics Dashboard
 
 A modern, AI-powered analytics platform built with React and FastAPI, featuring real-time data synchronization and local AI analysis.
@@ -149,5 +145,4 @@ MIT
 
 ## Author
 
-Built by Peeyush
->>>>>>> 83573ea (docs: Add comprehensive README)
+Built by Peeyush & Alok
