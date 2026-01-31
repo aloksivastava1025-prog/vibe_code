@@ -14,6 +14,7 @@ class AIEngine:
         # Default to 'mistral' if not specified. User can change this in .env
         self.model = os.getenv("OLLAMA_MODEL", "mistral")
         self.domain = "General"
+        self._cache = {} # Cache for analysis results
         print(f"[DEBUG] Raw Env OLLAMA_MODEL: {os.getenv('OLLAMA_MODEL')}")
         print(f"AI Engine initialized with local model: {self.model}")
 
@@ -40,113 +41,130 @@ class AIEngine:
 
     def ask(self, question, data_context):
         if data_context is None or data_context.empty:
-            return "Please upload a file first so I can analyze it."
+            yield "Please upload a file first so I can analyze it."
+            return
 
-        # Construct prompt
+        # Construct prompt using RICH context
         prompt = self._build_prompt(question, data_context)
         
+        print(f"\n[DEBUG] CHAT PROMPT:\n{prompt}\n")
+        
         try:
-            response = ollama.chat(model=self.model, messages=[
+            # Enable streaming
+            stream = ollama.chat(model=self.model, messages=[
                 {'role': 'user', 'content': prompt}
-            ])
-            return response['message']['content']
+            ], stream=True)
+            
+            for chunk in stream:
+                if 'message' in chunk and 'content' in chunk['message']:
+                    yield chunk['message']['content']
+                    
         except Exception as e:
-            return f"Error communicating with Local AI: {str(e)}. Is Ollama running?"
+            yield f"Error communicating with Local AI: {str(e)}. Is Ollama running?"
+
+    def _get_rich_stats(self, df):
+        """Helper to generate detailed stats for ANY size dataframe"""
+        stats_summary = []
+        stats_summary.append(f"Dimensions: {df.shape[0]} rows x {df.shape[1]} columns")
+        
+        # Numeric Stats
+        num_cols = df.select_dtypes(include=['number'])
+        if not num_cols.empty:
+            stats_summary.append("\nNumeric Statistics (All Rows):")
+            # describe() is powerful
+            desc = num_cols.describe(percentiles=[0.05, 0.25, 0.5, 0.75, 0.95]).to_string()
+            stats_summary.append(desc)
+            
+        # Categorical Stats
+        cat_cols = df.select_dtypes(include=['object', 'category'])
+        if not cat_cols.empty:
+            stats_summary.append("\nCategorical Samples:")
+            for c in cat_cols.columns[:5]:
+                uniques = df[c].unique()
+                if len(uniques) < 20:
+                    stats_summary.append(f"{c}: {', '.join(map(str, uniques))}")
+                else:
+                    stats_summary.append(f"{c}: {len(uniques)} unique values. Examples: {', '.join(map(str, uniques[:5]))}")
+        
+        return "\n".join(stats_summary)
 
     def _build_prompt(self, question, df):
-        # Show ALL data for small datasets (< 20 rows), otherwise show more rows
         num_rows = min(len(df), 10)
-        columns = ", ".join(df.columns.tolist())
-        
-        # Show actual data with index for reference
         preview = df.head(num_rows).to_string()
+        stats = self._get_rich_stats(df)
         
-        # Get key statistics
-        try:
-            numeric_cols = df.select_dtypes(include=['number']).columns.tolist()
-            if numeric_cols:
-                stats_dict = {}
-                for col in numeric_cols:
-                    stats_dict[col] = {
-                        'total': float(df[col].sum()),
-                        'average': float(df[col].mean()),
-                        'min': float(df[col].min()),
-                        'max': float(df[col].max())
-                    }
-                stats = "\n".join([f"{col}: Total={s['total']:.2f}, Avg={s['average']:.2f}, Min={s['min']:.2f}, Max={s['max']:.2f}" 
-                                   for col, s in stats_dict.items()])
-            else:
-                stats = "No numeric columns"
-        except Exception:
-            stats = "Statistics unavailable"
+        prompt = f"""You are Alex, a Senior Data Analyst. Answer based on the COMPREHENSIVE data statistics below.
         
-        prompt = f"""You are Alex, a data analyst. Answer based ONLY on the data below.
-
-DATASET ({len(df)} rows total):
-{preview}
-
-STATISTICS:
-{stats}
-
-USER QUESTION: {question}
-
-CRITICAL RULES:
-1. Use ONLY the numbers from the data above. Do NOT make up or estimate values.
-2. If asked about a metric, calculate it from the actual data shown.
-3. If the data doesn't contain the answer, say "I don't see that information in the current data."
-4. Be specific: cite actual numbers from the dataset.
-5. Keep answers under 3 sentences.
-
-Answer:"""
+        DATASET STATS (Covers ALL {len(df)} rows):
+        {stats}
+        
+        DATA PREVIEW (First {num_rows} rows):
+        {preview}
+        
+        USER QUESTION: {question}
+        
+        CRITICAL RULES:
+        1. Base your answer on the STATISTICS provided above (which cover the WHOLE file).
+        2. Do not say "I can only see 10 rows". You have the stats for everything.
+        3. If asked for max/min/avg, use the "Numeric Statistics" section.
+        4. Be concise and professional.
+        
+        Answer:"""
         return prompt
 
     def generate_detailed_analysis(self, data_context):
         if data_context is None or data_context.empty:
             return {"error": "No data"}
 
-        # Build a simple, focused prompt for CEO Mode
+        # Build a richer context for "Senior Analyst" Mode
         num_rows = min(len(data_context), 10)
         preview = data_context.head(num_rows).to_string()
         
-        # Calculate key metrics
-        try:
-            numeric_cols = data_context.select_dtypes(include=['number']).columns.tolist()
-            metrics_summary = []
-            for col in numeric_cols[:4]:  # Top 4 metrics
-                total = float(data_context[col].sum())
-                avg = float(data_context[col].mean())
-                metrics_summary.append(f"{col}: Total={total:.2f}, Average={avg:.2f}")
-            metrics_text = "\n".join(metrics_summary)
-        except Exception:
-            metrics_text = "No numeric data available"
+        # Calculate rich stats using shared helper
+        stats_text = self._get_rich_stats(data_context)
         
-        prompt = f"""You are a business analyst. Analyze this data and provide a CEO-level summary.
-
-DATA ({len(data_context)} rows):
-{preview}
-
-KEY METRICS:
-{metrics_text}
-
-Generate a JSON response with exactly this structure:
-{{
-  "insights": ["insight 1", "insight 2", "insight 3"],
-  "actions": ["action 1", "action 2", "action 3"],
-  "story": "A brief business narrative paragraph"
-}}
-
-Rules:
-- insights: 3 specific observations from the data (e.g., "Revenue increased 20% from Jan to Feb")
-- actions: 3 concrete recommendations (e.g., "Focus on North region which shows 50% growth")
-- story: 2-3 sentences summarizing the overall business situation
-
-Output ONLY the JSON. No markdown, no explanation."""
+        # --- CACHING LAYER ---
+        # unique key based on the data statistics (which represents the dataset state)
+        cache_key = hash(stats_text)
+        if cache_key in self._cache:
+            print(f"[DEBUG] Serving Analysis from CACHE (Key: {cache_key})")
+            return self._cache[cache_key]
+        # ---------------------
+        
+        prompt = f"""You are a Senior Business Intelligence Analyst. 
+        Your goal is to provide deep, actionable insights based on the ENTIRE dataset, utilizing the statistical summary below.
+        
+        DATA CONTEXT:
+        {stats_text}
+        
+        DATA PREVIEW (First {num_rows} rows):
+        {preview}
+        
+        Generate a JSON response with exactly this structure:
+        {{
+          "insights": ["insight 1", "insight 2", "insight 3", "insight 4"],
+          "actions": ["action 1", "action 2", "action 3"],
+          "story": "A professional executive summary of the business situation."
+        }}
+        
+        ANALYSIS GUIDELINES:
+        1. **Volatility & Distribution**: Look at Standard Deviation (std) and Percentiles (25%, 75%). Are there wide gaps?
+        2. **Outliers**: Compare Max values to the 95% or 75% quartiles.
+        3. **Correlations/Trends**: If you see columns like 'Date' or 'Month', infer trends.
+        4. **Specifics**: Cite actual numbers from the stats.
+        5. **Insights**: Provide 4 high-quality insights.
+        
+        Output ONLY the JSON."""
+        
+        print(f"\n[DEBUG] FINAL PROMPT SENT TO AI:\n{prompt}\n[DEBUG] END PROMPT\n")
         
         try:
             response = ollama.chat(model=self.model, messages=[
                 {'role': 'user', 'content': prompt}
             ])
             text = response['message']['content']
+            print(f"\n[DEBUG] RAW AI RESPONSE:\n{text}\n")
+            
             # Clean markdown wrappers
             text = text.replace("```json", "").replace("```", "").strip()
             
@@ -157,6 +175,10 @@ Output ONLY the JSON. No markdown, no explanation."""
             # Ensure all required keys exist
             if not all(k in parsed for k in ['insights', 'actions', 'story']):
                 raise ValueError("Missing required keys")
+            
+            # --- SAVE TO CACHE ---
+            self._cache[cache_key] = text
+            # ---------------------
             
             return text
         except Exception as e:

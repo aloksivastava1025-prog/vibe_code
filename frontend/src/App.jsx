@@ -1,48 +1,86 @@
 import React, { useState, useEffect } from 'react';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import UploadZone from './components/UploadZone';
 import LiveConnector from './components/LiveConnector';
 import Dashboard from './components/Dashboard';
 import AiChatWidget from './components/AiChat';
-import { FileUp, Radio } from 'lucide-react';
+import WorkspaceSelector from './components/WorkspaceSelector';
+import AuthPage from './pages/Auth';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
+import { FileUp, Radio, LogOut, User } from 'lucide-react';
 import clsx from 'clsx';
+import SplashScreen from './components/SplashScreen';
 
-function App() {
-  // Initialize state from localStorage if available
-  const [data, setData] = useState(() => {
-    const saved = localStorage.getItem('dashboardData');
+function PrivateRoute({ children }) {
+  const { user, loading } = useAuth();
+  const location = useLocation();
+
+  if (loading) {
+    return <div className="min-h-screen flex items-center justify-center">Loading...</div>;
+  }
+
+  if (!user) {
+    return <Navigate to="/auth" state={{ from: location }} replace />;
+  }
+
+  return children;
+}
+
+function DashboardLayout() {
+  const { user, logout } = useAuth();
+  const { currentWorkspace } = useWorkspace();
+
+  // Initialize state based on CURRENT workspace
+  const getSavedData = (wsId) => {
+    if (!wsId) return null;
+    const saved = localStorage.getItem(`dashboardData_${wsId}`);
     return saved ? JSON.parse(saved) : null;
-  });
+  };
 
-  const [mode, setMode] = useState(() => {
-    return localStorage.getItem('dashboardMode') || 'upload';
-  });
+  const [data, setData] = useState(null);
+  const [mode, setMode] = useState('upload');
+  const [connectionMode, setConnectionMode] = useState(null);
 
-  const [connectionMode, setConnectionMode] = useState(() => {
-    return localStorage.getItem('connectionMode') || null;
-  });
-
-  // Persist data to localStorage whenever it changes
+  // Load data when workspace changes
   useEffect(() => {
-    if (data) {
-      localStorage.setItem('dashboardData', JSON.stringify(data));
-    } else {
-      localStorage.removeItem('dashboardData');
+    if (currentWorkspace) {
+      setData(getSavedData(currentWorkspace.id));
+      const savedMode = localStorage.getItem(`dashboardMode_${currentWorkspace.id}`);
+      setMode(savedMode || 'upload');
+      const savedConn = localStorage.getItem(`connectionMode_${currentWorkspace.id}`);
+      setConnectionMode(savedConn || null);
     }
-  }, [data]);
+  }, [currentWorkspace]);
 
-  // Persist mode to localStorage
+  // Persist data to localStorage specific to workspace
   useEffect(() => {
-    localStorage.setItem('dashboardMode', mode);
-  }, [mode]);
-
-  // Persist connection mode to localStorage
-  useEffect(() => {
-    if (connectionMode) {
-      localStorage.setItem('connectionMode', connectionMode);
-    } else {
-      localStorage.removeItem('connectionMode');
+    if (currentWorkspace) {
+      if (data) {
+        localStorage.setItem(`dashboardData_${currentWorkspace.id}`, JSON.stringify(data));
+      } else {
+        localStorage.removeItem(`dashboardData_${currentWorkspace.id}`);
+      }
     }
-  }, [connectionMode]);
+  }, [data, currentWorkspace]);
+
+  // Persist mode
+  useEffect(() => {
+    if (currentWorkspace) {
+      localStorage.setItem(`dashboardMode_${currentWorkspace.id}`, mode);
+    }
+  }, [mode, currentWorkspace]);
+
+  // Persist connection mode
+  useEffect(() => {
+    if (currentWorkspace) {
+      if (connectionMode) {
+        localStorage.setItem(`connectionMode_${currentWorkspace.id}`, connectionMode);
+      } else {
+        localStorage.removeItem(`connectionMode_${currentWorkspace.id}`);
+      }
+    }
+  }, [connectionMode, currentWorkspace]);
 
   const handleDataConnect = (newData, modeType = 'upload') => {
     setData(newData);
@@ -52,8 +90,41 @@ function App() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans selection:bg-primary/20">
 
-      {!data ? (
-        <div className="min-h-screen flex flex-col items-center justify-center p-4">
+      {/* Navbar */}
+      <div className="bg-white border-b border-slate-200 sticky top-0 z-40">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex justify-between h-16">
+            <div className="flex items-center gap-4">
+              <span className="text-xl font-bold bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">
+                VibeAnalytics
+              </span>
+              <div className="h-6 w-px bg-slate-200 mx-2"></div>
+              <WorkspaceSelector />
+            </div>
+            <div className="flex items-center gap-4">
+              <div className="flex items-center gap-2 text-sm text-slate-600 bg-slate-50 px-3 py-1.5 rounded-full">
+                <User className="w-4 h-4" />
+                <span>{user?.username}</span>
+              </div>
+              <button onClick={logout} className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg" title="Logout">
+                <LogOut className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {!currentWorkspace ? (
+        <div className="p-8 text-center min-h-[50vh] flex flex-col items-center justify-center">
+          <h2 className="text-2xl font-bold text-slate-800 mb-4">Select a Workspace</h2>
+          <p className="text-slate-500 mb-8 max-w-md">
+            You need to select or create a workspace to start analyzing data.
+            Use the dropdown in the top navigation bar.
+          </p>
+          <div className="animate-pulse bg-slate-200 w-64 h-8 rounded-lg"></div>
+        </div>
+      ) : !data ? (
+        <div className="min-h-[calc(100vh-64px)] flex flex-col items-center justify-center p-4">
           <div className="w-full max-w-4xl mx-auto text-center mb-12 animate-in fly-in-from-bottom-5 duration-700">
             <h1 className="text-4xl md:text-6xl font-extrabold tracking-tight text-slate-900 mb-4">
               Analytics <span className="text-primary">Reimagined</span>
@@ -126,4 +197,28 @@ function FeatureItem({ title, desc }) {
   );
 }
 
-export default App;
+
+export default function App() {
+  const [showSplash, setShowSplash] = useState(true);
+
+  return (
+    <Router>
+      <AuthProvider>
+        <WorkspaceProvider>
+          {showSplash ? (
+            <SplashScreen onComplete={() => setShowSplash(false)} />
+          ) : (
+            <Routes>
+              <Route path="/auth" element={<AuthPage />} />
+              <Route path="/" element={
+                <PrivateRoute>
+                  <DashboardLayout />
+                </PrivateRoute>
+              } />
+            </Routes>
+          )}
+        </WorkspaceProvider>
+      </AuthProvider>
+    </Router>
+  );
+}

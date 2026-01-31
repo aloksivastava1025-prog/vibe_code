@@ -3,11 +3,14 @@ import { Send, Bot, User, Sparkles } from 'lucide-react';
 import axios from 'axios';
 import { clsx } from 'clsx';
 import ReactMarkdown from 'react-markdown';
+import { API_BASE_URL } from '../config';
+import { useWorkspace } from '../context/WorkspaceContext';
 
 export default function AiChatWidget() {
+    const { currentWorkspace } = useWorkspace();
     const [isOpen, setIsOpen] = useState(false);
     const [messages, setMessages] = useState([
-        { role: 'ai', content: "Hey there! I'm Alex, your Data Partner 🚀. I've analyzed your numbers—what growth goal are we tackling today?" }
+        { role: 'ai', content: "Hey there! I'm Alex, your Data Partner 🚀. I've analyzed your numbers—what growth growth goal are we tackling today?" }
     ]);
     const [input, setInput] = useState("");
     const [loading, setLoading] = useState(false);
@@ -30,13 +33,55 @@ export default function AiChatWidget() {
         setInput("");
         setLoading(true);
 
+        // Add placeholder for AI response
+        setMessages(prev => [...prev, { role: 'ai', content: "" }]);
+
         try {
-            const response = await axios.post('http://localhost:8000/query', null, {
-                params: { question: userMsg }
+            const response = await fetch(`${API_BASE_URL}/query?question=${encodeURIComponent(userMsg)}`, {
+                method: 'POST',
+                headers: {
+                    'X-Workspace-ID': currentWorkspace?.id.toString() || '1'
+                }
             });
-            setMessages(prev => [...prev, { role: 'ai', content: response.data.answer }]);
+
+            if (!response.ok) throw new Error("Network response was not ok");
+            if (!response.body) throw new Error("ReadableStream not supported");
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let aiText = "";
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                const chunk = decoder.decode(value, { stream: true });
+                aiText += chunk;
+
+                // Update the last message (AI's response) with new chunk
+                setMessages(prev => {
+                    const newMessages = [...prev];
+                    const lastMsg = newMessages[newMessages.length - 1];
+                    if (lastMsg.role === 'ai') {
+                        lastMsg.content = aiText;
+                    }
+                    return newMessages;
+                });
+            }
+
         } catch (err) {
-            setMessages(prev => [...prev, { role: 'ai', content: "Sorry, I encountered an error providing an answer." }]);
+            console.error("Chat error:", err);
+            setMessages(prev => {
+                // If last message was empty AI response, replace it. Otherwise append error.
+                const newMessages = [...prev];
+                const lastMsg = newMessages[newMessages.length - 1];
+                if (lastMsg.role === 'ai' && !lastMsg.content) {
+                    lastMsg.content = "Sorry, I encountered an error providing an answer.";
+                } else {
+                    newMessages.push({ role: 'ai', content: "Sorry, I encountered an error providing an answer." });
+                }
+                return newMessages;
+            });
         } finally {
             setLoading(false);
         }

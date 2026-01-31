@@ -103,3 +103,47 @@ class DataParser:
             data = self.df[[x_col, y_col]].dropna().head(100).to_dict(orient='records')
             return data
         return []
+
+    def get_rich_summary(self):
+        """
+        Generates a statistical summary of the ENTIRE dataset.
+        This allows the AI to understand the whole file without reading every row.
+        """
+        if self.df is None or self.df.empty:
+            return "No data available."
+            
+        summary = []
+        summary.append(f"TOTAL ROWS: {len(self.df)}")
+        summary.append(f"COLUMNS: {', '.join(self.df.columns)}")
+        
+        # Numeric Stats
+        numeric_cols = self.df.select_dtypes(include=['number']).columns
+        if not numeric_cols.empty:
+            summary.append("\nNUMERIC STATISTICS (Computed over ALL rows):")
+            stats = self.df[numeric_cols].describe(percentiles=[0.25, 0.5, 0.75]).T
+            for col, row in stats.iterrows():
+                summary.append(
+                    f"- {col}: Mean={row['mean']:.2f}, Min={row['min']:.2f}, Max={row['max']:.2f}, "
+                    f"StdDev={row['std']:.2f}, Median={row['50%']:.2f}"
+                )
+        
+        # Categorical Stats
+        cat_cols = self.df.select_dtypes(exclude=['number', 'datetime']).columns
+        if not cat_cols.empty:
+            summary.append("\nCATEGORICAL COLUMNS (Top values):")
+            for col in cat_cols:
+                if self.df[col].nunique() < 50: # Only summarize low cardinality
+                    top = self.df[col].value_counts().head(5).to_dict()
+                    top_str = ", ".join([f"{k} ({v})" for k, v in top.items()])
+                    summary.append(f"- {col}: {self.df[col].nunique()} unique. Top: {top_str}")
+                else:
+                    summary.append(f"- {col}: {self.df[col].nunique()} unique values (High Cardinality)")
+
+        # Date Stats
+        date_cols = self.df.select_dtypes(include=['datetime']).columns
+        if not date_cols.empty:
+             summary.append("\nDATE RANGES:")
+             for col in date_cols:
+                 summary.append(f"- {col}: From {self.df[col].min()} to {self.df[col].max()}")
+
+        return "\n".join(summary)

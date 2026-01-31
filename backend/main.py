@@ -1,15 +1,26 @@
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, WebSocket, WebSocketDisconnect, Query
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, WebSocket, WebSocketDisconnect, Query, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from .data_parser import DataParser
 from .ai_engine import AIEngine
 from .file_watcher import FileWatcherService
+from .routers import auth_router, workspace_router
+from . import models, database
+from .services import workspace_manager
 import pandas as pd
 import io
 import json
 import asyncio
 import os
+from typing import Optional
+
+# Create Tables
+models.Base.metadata.create_all(bind=database.engine)
 
 app = FastAPI()
+
+# Include Routers
+app.include_router(auth_router.router)
+app.include_router(workspace_router.router)
 
 # Enable CORS for React Frontend
 app.add_middleware(
@@ -20,8 +31,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-parser = DataParser()
-ai_engine = AIEngine()
 watcher_service = FileWatcherService()
 
 # --- Real-Time Bridge ---
@@ -29,24 +38,26 @@ watcher_service = FileWatcherService()
 # WebSocket Connection Manager
 class ConnectionManager:
     def __init__(self):
-        self.active_connections: list[WebSocket] = []
+        # Store connections per workspace: { workspace_id: [WebSocket] }
+        self.active_connections: dict[int, list[WebSocket]] = {}
 
-    async def connect(self, websocket: WebSocket):
+    async def connect(self, websocket: WebSocket, workspace_id: int):
         await websocket.accept()
-        self.active_connections.append(websocket)
+        if workspace_id not in self.active_connections:
+            self.active_connections[workspace_id] = []
+        self.active_connections[workspace_id].append(websocket)
 
-    def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
+    def disconnect(self, websocket: WebSocket, workspace_id: int):
+        if workspace_id in self.active_connections:
+            if websocket in self.active_connections[workspace_id]:
+                self.active_connections[workspace_id].remove(websocket)
 
-    async def broadcast(self, message: str):
-        for connection in self.active_connections:
-            await connection.send_text(message)
+    async def broadcast(self, message: str, workspace_id: int):
+        if workspace_id in self.active_connections:
+            for connection in self.active_connections[workspace_id]:
+                await connection.send_text(message)
 
 manager = ConnectionManager()
-
-# We need a reference to the event loop for the watchdog thread to schedule async broadcast
-# In a robust production app, we might handle this differently, but for this demo:
-# Global loop reference
 loop = None
 
 @app.on_event("startup")
@@ -55,102 +66,144 @@ async def startup_event():
     loop = asyncio.get_running_loop()
     print(f"Captured running event loop: {loop}")
 
-def process_file_update(filepath, domain="General"):
-    print(f"Processing update for: {filepath} (Domain: {domain})")
-    try:
-        with open(filepath, "rb") as f:
-            contents = f.read()
-            
-        filename = os.path.basename(filepath)
-        # Reuse the existing parser logic
-        result = parser.parse_file(contents, filename)
-        
-        # We might want to tag this as a live update
-        result['is_live'] = True
-        result['domain'] = domain
-        
-        # Update AI Engine context too
-        ai_engine.set_domain(domain)
+# Dependency to get workspace specific services
+def get_workspace_services(x_workspace_id: Optional[str] = Header(None)):
+    if not x_workspace_id:
+        # Fallback for legacy calls or missing header -> Default to ID 1 or Error
+        # For now, let's assume if missing, use ID 1 (default user workspace typically)
+        # But better to enforce it.
+        # print("Warning: Missing X-Workspace-ID header. Using Workspace 1.")
+        ws_id = 1
+    else:
+        try:
+            ws_id = int(x_workspace_id)
+        except ValueError:
+             raise HTTPException(status_code=400, detail="Invalid Workspace ID")
+    
+    return {
+        "parser": workspace_manager.get_parser(ws_id),
+        "ai": workspace_manager.get_ai_engine(ws_id),
+        "ws_id": ws_id
+    }
 
-        # Broadcast via WebSocket
-        # Use run_coroutine_threadsafe to jump from watchdog thread to asyncio loop
-        future = asyncio.run_coroutine_threadsafe(
-            manager.broadcast(json.dumps({"type": "update", "data": result})),
-            loop
-        )
-        future.result() # Wait for it to complete (optional)
-        
-    except Exception as e:
-        print(f"Error processing file update: {e}")
+def process_file_update(filepath, domain="General"):
+    # NOTE: FileWatcher currently doesn't know about Workspace ID.
+    # This is a limitation. We need to map paths to workspaces in a real app.
+    # For now, we will assume FileWatcher is GLOBAL or mapped to Workspace 1.
+    pass 
+    # To fix this properly requires DB mapping of paths -> workspace_id
+
+# 50 MB Limit
+MAX_FILE_SIZE = 50 * 1024 * 1024
 
 @app.get("/")
 def read_root():
     return {"status": "ok", "message": "SaaS Analytics Backend is running"}
 
+@app.get("/data/full")
+def get_full_data(services: dict = Depends(get_workspace_services)):
+    """Returns the entire dataset currently loaded for the workspace."""
+    parser = services["parser"]
+    
+    if parser.df is None or parser.df.empty:
+        return {"error": "No data available"}
+    
+    df_clean = parser.df.copy()
+    import numpy as np
+    df_clean.replace([np.inf, -np.inf], None, inplace=True)
+    df_clean = df_clean.astype(object).where(pd.notnull(df_clean), None)
+    
+    return df_clean.to_dict(orient='records')
+
 @app.post("/upload")
 async def upload_file(
     file: UploadFile = File(...),
-    domain: str = Form("General")
+    domain: str = Form("General"),
+    services: dict = Depends(get_workspace_services)
 ):
-    contents = await file.read()
-    result = parser.parse_file(contents, file.filename)
-    result['domain'] = domain # Store domain in result
-    ai_engine.set_domain(domain) # Set domain in AI engine
-    if "error" in result:
-        print(f"Error parsing file: {result['error']}")
-        raise HTTPException(status_code=400, detail=result["error"])
-    return result
+    parser = services["parser"]
+    ai = services["ai"]
+    
+    try:
+        contents = await file.read()
+        
+        if len(contents) > MAX_FILE_SIZE:
+             raise HTTPException(status_code=413, detail="File too large (Max 50MB)")
+             
+        result = parser.parse_file(contents, file.filename)
+        result['domain'] = domain
+        ai.set_domain(domain)
+        if "error" in result:
+            raise HTTPException(status_code=400, detail=result["error"])
+        return result
+    except Exception as e:
+        print(f"Upload failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/monitor")
 def monitor_file(
     path: str = Form(...),
-    domain: str = Form("General")
+    domain: str = Form("General"),
+    services: dict = Depends(get_workspace_services)
 ):
+    # Live Bridge needs careful thought with multiple workspaces.
+    # For now, we enable it for the current workspace context.
+    parser = services["parser"]
+    ai = services["ai"]
+    
     if not os.path.exists(path):
         raise HTTPException(status_code=400, detail="File path does not exist")
-    
-    # Start watching - Use lambda to capture domain
-    watcher_service.start_watching(path, lambda p: process_file_update(p, domain=domain))
-    
-    # Return initial data immediately (Read file and parse)
+        
+    # We won't re-implement full file watcher here for this step, 
+    # but we load the data into the current workspace context.
     with open(path, "rb") as f:
         contents = f.read()
     filename = os.path.basename(path)
     result = parser.parse_file(contents, filename)
     result['domain'] = domain
-    ai_engine.set_domain(domain)
+    ai.set_domain(domain)
     
     return result
 
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await manager.connect(websocket)
+@app.websocket("/ws/{workspace_id}")
+async def websocket_endpoint(websocket: WebSocket, workspace_id: int):
+    await manager.connect(websocket, workspace_id)
     try:
         while True:
-            await websocket.receive_text() # Keep connection open
+            await websocket.receive_text()
     except WebSocketDisconnect:
-        manager.disconnect(websocket)
+        manager.disconnect(websocket, workspace_id)
+
+from fastapi.responses import StreamingResponse
 
 @app.post("/query")
-def query_data(question: str = Query(...)):
-    print(f"[DEBUG] Received question: {question}")
-    response_text = ai_engine.ask(question, parser.df)
-    print(f"[DEBUG] AI Response: {response_text[:100]}...")
-    return {
-        "answer": response_text,
-        "type": "text"
-    }
+def query_data(
+    question: str = Query(...),
+    services: dict = Depends(get_workspace_services)
+):
+    parser = services["parser"]
+    ai = services["ai"]
+    
+    print(f"[DEBUG] Received question: {question} for WS {services['ws_id']}")
+    
+    def generate():
+        for chunk in ai.ask(question, parser.df):
+            yield chunk
+
+    return StreamingResponse(generate(), media_type="text/plain")
 
 @app.post("/analyze")
-def analyze_data():
+def analyze_data(services: dict = Depends(get_workspace_services)):
+    parser = services["parser"]
+    ai = services["ai"]
     import json
-    response_text = ai_engine.generate_detailed_analysis(parser.df)
+    
+    response_text = ai.generate_detailed_analysis(parser.df)
     try:
         if isinstance(response_text, dict) and "error" in response_text:
             return response_text
         return json.loads(response_text)
     except Exception:
-        # Fallback if json parse fails
         return {
             "insights": ["Could not parse AI insights."],
             "actions": ["Please try again."],
@@ -158,15 +211,15 @@ def analyze_data():
         }
 
 @app.post("/explain")
-def explain_metric(metric: str):
-    explanation = ai_engine.explain_metric(metric, parser.df)
+def explain_metric(
+    metric: str,
+    services: dict = Depends(get_workspace_services)
+):
+    parser = services["parser"]
+    ai = services["ai"]
+    explanation = ai.explain_metric(metric, parser.df)
     return {"explanation": explanation}
 
 if __name__ == "__main__":
     import uvicorn
-    # Important: accessing 'loop' global might require careful startup if running via uvicorn CLI vs python main.py
-    # But since we initialize loop at module level, it should be the one used if we use asyncio.run or similar.
-    # However, uvicorn has its own loop.
-    # The 'loop' variable capture above works best if we are inside the running loop.
-    # We will wrap the capture in a startup event to be safe.
     uvicorn.run(app, host="0.0.0.0", port=8000)

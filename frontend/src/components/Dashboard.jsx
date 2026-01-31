@@ -2,12 +2,37 @@ import React from 'react';
 import MetricCard from './MetricCard';
 import SmartChart from './SmartChart';
 import StrategySimulator from './StrategySimulator';
-import { LayoutDashboard, Calendar, Download, Bell, AlertTriangle, TrendingUp } from 'lucide-react';
+import { LayoutDashboard, Calendar, Download, Bell, AlertTriangle, TrendingUp, Maximize2, X } from 'lucide-react';
+import { API_BASE_URL } from '../config';
 
 export default function Dashboard({ data, filename, onReset, isLive }) {
     // Local state to handle real-time updates
     const [dashboardData, setDashboardData] = React.useState(data);
     const { kpis, columns, numericColumns, dateColumns, preview } = dashboardData;
+
+    // Full Data Modal State
+    const [showFullData, setShowFullData] = React.useState(false);
+    const [fullData, setFullData] = React.useState([]);
+
+    const fetchFullData = async () => {
+        try {
+            // Dynamically import axios only when needed
+            const axios = (await import('axios')).default;
+            const res = await axios.get(`${API_BASE_URL}/data/full`);
+
+            if (res.data) {
+                if (res.data.error) {
+                    alert(res.data.error + " (Please upload the file again)");
+                    return;
+                }
+                setFullData(res.data);
+                setShowFullData(true);
+            }
+        } catch (e) {
+            console.error("Failed to fetch full data", e);
+            alert("Could not load full data. Server might be restarting. Please try again.");
+        }
+    };
 
     // Initialize activeTab from localStorage
     const [activeTab, setActiveTab] = React.useState(() => {
@@ -286,8 +311,14 @@ export default function Dashboard({ data, filename, onReset, isLive }) {
 
                         {/* Data Table Preview */}
                         <section className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-                            <div className="px-6 py-4 border-b border-slate-100">
+                            <div className="px-6 py-4 border-b border-slate-100 flex justify-between items-center">
                                 <h2 className="text-lg font-semibold text-slate-900">Raw Data Preview</h2>
+                                <button
+                                    onClick={fetchFullData}
+                                    className="flex items-center gap-2 text-sm text-primary font-medium hover:underline bg-blue-50 px-3 py-1.5 rounded-lg transition-colors border border-blue-100"
+                                >
+                                    <Maximize2 className="w-4 h-4" /> Expand All Data
+                                </button>
                             </div>
                             <div className="overflow-x-auto">
                                 <table className="min-w-full divide-y divide-slate-200">
@@ -312,6 +343,52 @@ export default function Dashboard({ data, filename, onReset, isLive }) {
                                 </table>
                             </div>
                         </section>
+                    </div>
+                )}
+
+                {/* Full Data Modal */}
+                {showFullData && (
+                    <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-200">
+                        <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl max-h-[90vh] flex flex-col">
+                            <div className="p-6 border-b border-slate-200 flex justify-between items-center">
+                                <div>
+                                    <h2 className="text-xl font-bold text-slate-900">Full Dataset View</h2>
+                                    <p className="text-sm text-slate-500">{fullData.length} total rows loaded.</p>
+                                </div>
+                                <button onClick={() => setShowFullData(false)} className="p-2 hover:bg-slate-100 rounded-full transition-colors">
+                                    <X className="w-6 h-6 text-slate-500" />
+                                </button>
+                            </div>
+                            <div className="flex-1 overflow-auto p-0">
+                                <table className="min-w-full divide-y divide-slate-200">
+                                    <thead className="bg-slate-50 sticky top-0 z-10">
+                                        <tr>
+                                            {columns.map((col, idx) => (
+                                                <th key={idx} className="px-6 py-3 text-left text-xs font-medium text-slate-500 uppercase tracking-wider bg-slate-50 border-b border-slate-200">
+                                                    {col}
+                                                </th>
+                                            ))}
+                                        </tr>
+                                    </thead>
+                                    <tbody className="bg-white divide-y divide-slate-100 text-sm text-slate-600">
+                                        {fullData.map((row, idx) => (
+                                            <tr key={idx} className="hover:bg-slate-50">
+                                                {columns.map((col, cIdx) => (
+                                                    <td key={cIdx} className="px-6 py-3 whitespace-nowrap">
+                                                        {typeof row[col] === 'object' ? JSON.stringify(row[col]) : (row[col]?.toString() || '-')}
+                                                    </td>
+                                                ))}
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                            <div className="p-4 border-t border-slate-200 bg-slate-50 rounded-b-2xl flex justify-end">
+                                <button onClick={() => setShowFullData(false)} className="px-4 py-2 bg-white border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 font-medium shadow-sm">
+                                    Close
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 )}
 
